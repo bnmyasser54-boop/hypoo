@@ -2,6 +2,24 @@
 
 All notable changes to **Rustamic (Dynamic Rust)** are documented in this file.
 
+## [Hypoo 1.10.0] - 2026-12-25
+
+### Added
+- **Free Aladhan API (primary source)**: Today's and tomorrow's Cairo times are fetched from
+  `api.aladhan.com/v1/timingsByCity` (method 5, Egyptian General Authority of Survey, no key)
+  on a background thread and cached per day in `prayer-cache.json` next to the config, so
+  alerts keep working offline. The built-in solar calculation remains as an instant offline
+  fallback (with retry every 20 minutes). Alert scheduling/next-prayer now use whichever
+  day table is active (API or local).
+- **Poni-style prayer strip**: Hijri date from the API, an imsak/sunrise/qibla line
+  (Cairo qibla ≈ 136° SE, computed), a large next-prayer countdown block, the alert summary
+  pill (`قبل 10 دقيقة ▾` style, master toggle), and a five-prayer timeline with a
+  current-time marker dot that rolls over to tomorrow after Isha. Layout inspired by
+  [Poni](https://github.com/liimalim/Poni)'s prayer view (reimplemented from scratch;
+  that repo ships no source code).
+
+---
+
 ## [Hypoo 1.9.0] - 2026-12-25
 
 Fork of Rustamic v1.8.2 adding Cairo prayer times and Windows-x64-only builds.

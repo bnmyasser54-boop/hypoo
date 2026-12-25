@@ -278,6 +278,7 @@ pub enum UiEffect {
     SpotifyDisconnect,
     FocusTimerCompleted,
     PrayerAlert { play_sound: bool },
+    RefreshPrayerTimes,
     SearchMusic {
         query: String,
         target: crate::search::SearchTarget,
@@ -505,6 +506,11 @@ pub struct UiState {
     prayer_alert_at: Option<Instant>,
     prayer_panel_tick_at: Option<Instant>,
     prayer_alert_seq: u64,
+    // Hypoo fork: API-fetched day infos (today/tomorrow) + refresh bookkeeping.
+    pub prayer_days: Vec<crate::prayer::PrayerDayInfo>,
+    prayer_api_ready_for: Option<String>,
+    prayer_last_request_at: Option<Instant>,
+    prayer_retry_at: Option<Instant>,
     pub control_center: crate::control_center::ControlCenterState,
     cc_last_refresh: Option<Instant>,
     cc_brightness_hold_until: Option<Instant>,
@@ -698,6 +704,20 @@ impl UiState {
             prayer_alert_at: None,
             prayer_panel_tick_at: None,
             prayer_alert_seq: 0,
+            prayer_days: {
+                let pd = crate::prayer::PrayerDate {
+                    year: today.year,
+                    month: today.month,
+                    day: today.day,
+                };
+                vec![
+                    crate::prayer::PrayerDayInfo::local(pd),
+                    crate::prayer::PrayerDayInfo::local(crate::prayer::add_days(pd, 1)),
+                ]
+            },
+            prayer_api_ready_for: None,
+            prayer_last_request_at: None,
+            prayer_retry_at: None,
             control_center: crate::control_center::ControlCenterState::default(),
             cc_last_refresh: None,
             cc_brightness_hold_until: None,
@@ -1269,7 +1289,7 @@ impl UiState {
     fn show_prayer_banner(&mut self, event: &crate::prayer::AlertEvent) {
         self.prayer_alert_seq = self.prayer_alert_seq.wrapping_add(1);
         let local_now = crate::prayer::now_local();
-        let (next_kind, _next_date, next_mins) = crate::prayer::next_prayer(&local_now);
+        let (next_kind, _next_date, next_mins) = self.next_prayer_now(&local_now);
         let h24 = self.config.clock_24h;
         let banner = NotifBanner {
             id: 9_000_000_000 + self.prayer_alert_seq,
@@ -1307,6 +1327,56 @@ impl UiState {
             .max(10_000);
         self.notif_until = Some(now + std::time::Duration::from_millis(dur_ms));
         self.dirty = true;
+    }
+
+    /// Day info for `date`: API/cached data when available, else local calc.
+    pub fn prayer_info_for(
+        &self,
+        date: crate::prayer::PrayerDate,
+    ) -> crate::prayer::PrayerDayInfo {
+        self.prayer_days
+            .iter()
+            .find(|d| d.date == date)
+            .copied()
+            .unwrap_or_else(|| crate::prayer::PrayerDayInfo::local(date))
+    }
+
+    /// Rolling window (yesterday..tomorrow) used for alerts + next prayer.
+    pub fn prayer_window_days(
+        &self,
+        now: &crate::prayer::LocalDateTime,
+    ) -> Vec<crate::prayer::PrayerDayInfo> {
+        (-1..=1)
+            .map(|delta| self.prayer_info_for(crate::prayer::add_days(now.date, delta)))
+            .collect()
+    }
+
+    fn next_prayer_now(
+        &self,
+        now: &crate::prayer::LocalDateTime,
+    ) -> (crate::prayer::PrayerKind, crate::prayer::PrayerDate, u32) {
+        let days = self.prayer_window_days(now);
+        crate::prayer::next_prayer_with(&days, now)
+            .unwrap_or_else(|| crate::prayer::next_prayer(now))
+    }
+
+    pub fn on_prayer_update(&mut self, days: Vec<crate::prayer::PrayerDayInfo>) {
+        if days.is_empty() {
+            return;
+        }
+        let today = crate::prayer::now_local().date;
+        let ready = days.iter().any(|d| d.from_api && d.date == today);
+        self.prayer_days = days;
+        if ready {
+            self.prayer_api_ready_for = Some(crate::prayer::date_key(today));
+            self.prayer_retry_at = None;
+        }
+        self.dirty = true;
+    }
+
+    pub fn on_prayer_failed(&mut self) {
+        self.prayer_retry_at =
+            Some(Instant::now() + std::time::Duration::from_secs(20 * 60));
     }
 
     pub fn show_now_playing(&self) -> bool {
@@ -1553,7 +1623,7 @@ impl UiState {
                 ExpandedPanel::ControlCenter => 194.0 * scale,
                 ExpandedPanel::Widgets => {
                     if self.config.show_prayer_times {
-                        292.0 * scale
+                        380.0 * scale
                     } else {
                         218.0 * scale
                     }
@@ -1822,6 +1892,7 @@ impl UiState {
         // for the 1Hz Widgets countdown while that panel is open.
         consider(self.prayer_alert_at);
         consider(self.prayer_panel_tick_at);
+        consider(self.prayer_retry_at);
 
         // Schedule exact zero-CPU wakeup for the next synced lyric sentence (or marquee start)!
         if !self.expanded && self.is_lyric_pill_active() {
@@ -2101,28 +2172,55 @@ impl UiState {
         // Cairo prayer alerts (Hypoo fork): deadline-driven top-of-tick check.
         // The main loop sleeps in the kernel until `prayer_alert_at`
         // (see `next_deadline_us`), so this costs 0% idle CPU.
-        if self.config.prayer_alerts_enabled
-            && !self.config.prayer_alert_offsets.is_empty()
-        {
-            let due = self.prayer_alert_at.map(|t| now >= t).unwrap_or(true);
-            if due {
-                let local_now = crate::prayer::now_local();
-                let events = crate::prayer::collect_due_alerts(
-                    &local_now,
-                    &self.config.prayer_alert_offsets,
-                    &mut self.prayer_fired,
-                );
-                for ev in &events {
-                    self.show_prayer_banner(ev);
-                    effects.push(UiEffect::PrayerAlert {
-                        play_sound: self.config.prayer_sound_enabled,
-                    });
+        // Times come from the Aladhan API (cached per day on disk) when
+        // available, falling back to the built-in offline calculation.
+        if self.config.show_prayer_times || self.config.prayer_alerts_enabled {
+            let local_now = crate::prayer::now_local();
+            // Fetch today's official times once per day; retry every 20 min.
+            let today_key = crate::prayer::date_key(local_now.date);
+            if self.prayer_api_ready_for.as_deref() != Some(today_key.as_str()) {
+                let due = self
+                    .prayer_last_request_at
+                    .map(|t| now.duration_since(t) >= std::time::Duration::from_secs(20 * 60))
+                    .unwrap_or(true);
+                if due {
+                    self.prayer_last_request_at = Some(now);
+                    self.prayer_retry_at =
+                        Some(now + std::time::Duration::from_secs(20 * 60));
+                    effects.push(UiEffect::RefreshPrayerTimes);
                 }
-                self.prayer_alert_at = crate::prayer::secs_until_next_alert(
-                    &crate::prayer::now_local(),
-                    &self.config.prayer_alert_offsets,
-                )
-                .map(|s| now + std::time::Duration::from_secs(s.max(1)));
+            }
+            if self.config.prayer_alerts_enabled
+                && !self.config.prayer_alert_offsets.is_empty()
+            {
+                let due = self.prayer_alert_at.map(|t| now >= t).unwrap_or(true);
+                if due {
+                    let days = self.prayer_window_days(&local_now);
+                    let events = crate::prayer::collect_due_alerts_with(
+                        &days,
+                        &local_now,
+                        &self.config.prayer_alert_offsets,
+                        &mut self.prayer_fired,
+                    );
+                    for ev in &events {
+                        self.show_prayer_banner(ev);
+                        effects.push(UiEffect::PrayerAlert {
+                            play_sound: self.config.prayer_sound_enabled,
+                        });
+                    }
+                    let mut sched_days = days;
+                    sched_days.push(
+                        self.prayer_info_for(crate::prayer::add_days(local_now.date, 2)),
+                    );
+                    self.prayer_alert_at = crate::prayer::secs_until_next_alert_with(
+                        &sched_days,
+                        &crate::prayer::now_local(),
+                        &self.config.prayer_alert_offsets,
+                    )
+                    .map(|s| now + std::time::Duration::from_secs(s.max(1)));
+                }
+            } else {
+                self.prayer_alert_at = None;
             }
         } else {
             self.prayer_alert_at = None;
@@ -6768,7 +6866,7 @@ WidgetAction::SelectSearchTab(tab) => {
             // Hypoo fork: reserve a bottom strip for Cairo prayer times; the
             // calendar/weather cards keep using `panel_h` as their height.
             let prayer_strip_h = if self.config.show_prayer_times {
-                96.0 * s
+                184.0 * s
             } else {
                 0.0
             };
@@ -7204,10 +7302,11 @@ WidgetAction::SelectSearchTab(tab) => {
             }
 
             // Hypoo fork: Cairo prayer-times strip (full width, bottom of the
-            // Widgets panel). RTL column order: Fajr at the right edge.
-            // Row 1: hide pill + title + next-prayer countdown + alert/sound
-            // toggles. Row 2: multi-offset chips (0/5/10/15/30/60 min before).
-            // Row 3: the six times, with the next prayer highlighted.
+            // Widgets panel), laid out like Poni's prayer view: Hijri date +
+            // imsak/sunrise/qibla line, big next-prayer countdown, alert pill,
+            // multi-offset chips, and a 5-prayer timeline with a now-marker.
+            // Times come from the Aladhan API when available (cached/day),
+            // otherwise from the built-in offline calculation.
             if self.config.show_prayer_times && full_panel_h > panel_h + 20.0 {
                 let strip_y = panel_y + panel_h + 8.0 * s;
                 let strip_h = (panel_y + full_panel_h - strip_y).max(30.0);
@@ -7221,122 +7320,256 @@ WidgetAction::SelectSearchTab(tab) => {
                     self.config.specular_intensity,
                 );
                 let local_now = crate::prayer::now_local();
-                let times = crate::prayer::prayer_times(local_now.date);
-                let (next_kind, next_date, next_mins) = crate::prayer::next_prayer(&local_now);
+                let today_info = self.prayer_info_for(local_now.date);
+                let (next_kind, next_date, next_mins) = self.next_prayer_now(&local_now);
                 let now_abs =
                     crate::prayer::abs_secs(local_now.date, local_now.secs_of_day as i64);
                 let next_abs = crate::prayer::abs_secs(next_date, next_mins as i64 * 60);
-                let h24 = self.config.clock_24h;
                 let pad = 10.0 * s;
-                let row_h = 18.0 * s;
+                let green = Rgba::u8(52, 211, 153, 0.98);
 
-                let hide_rect = RectF {
-                    x: panel_x + pad,
-                    y: strip_y + 5.0 * s,
-                    w: 20.0 * s,
-                    h: row_h,
-                };
-                let hov = hide_rect.contains(self.mouse_x, self.mouse_y);
-                r.draw_glass_pill_btn(
-                    hide_rect.x,
-                    hide_rect.y,
-                    hide_rect.w,
-                    hide_rect.h,
-                    row_h * 0.5,
-                    hov,
-                    false,
-                    accent,
+                // Row 1: Hijri date (left) · imsak / sunrise / qibla (right).
+                let row1_y = strip_y + 6.0 * s;
+                let row_h = 15.0 * s;
+                let hijri_month_name = crate::prayer::HIJRI_MONTHS_AR
+                    .get((today_info.hijri_month.saturating_sub(1)) as usize)
+                    .copied()
+                    .unwrap_or("؟");
+                let hijri_txt = format!(
+                    "{} {} {} هـ",
+                    today_info.hijri_day, hijri_month_name, today_info.hijri_year
                 );
                 r.draw_text(
-                    "\u{00D7}",
-                    hide_rect.x,
-                    hide_rect.y - 1.0,
-                    hide_rect.w,
-                    hide_rect.h,
-                    family,
-                    11.0 * fscale,
-                    600,
-                    Rgba::new(1.0, 1.0, 1.0, 0.80),
-                    TextAlign::Center,
-                    crisp,
-                );
-                self.widgets.push(HitItem {
-                    rect: hide_rect,
-                    action: WidgetAction::TogglePrayerTimes,
-                });
-
-                let title_x = hide_rect.x + hide_rect.w + 6.0 * s;
-                let title_w = 122.0 * s;
-                r.draw_text(
-                    "مواقيت الصلاة · القاهرة",
-                    title_x,
-                    hide_rect.y,
-                    title_w,
-                    row_h,
-                    family,
-                    10.0 * fscale,
-                    700,
-                    Rgba::new(1.0, 1.0, 1.0, 0.96),
-                    TextAlign::Left,
-                    crisp,
-                );
-
-                let next_txt = format!(
-                    "القادمة {} بعد {}",
-                    next_kind.name_ar(),
-                    crate::prayer::fmt_countdown((next_abs - now_abs).max(0) as u64)
-                );
-                r.draw_text(
-                    &next_txt,
-                    title_x + title_w + 4.0 * s,
-                    hide_rect.y,
-                    150.0 * s,
+                    &hijri_txt,
+                    panel_x + pad,
+                    row1_y,
+                    130.0 * s,
                     row_h,
                     family,
                     9.5 * fscale,
                     600,
-                    Rgba::new(accent.r, accent.g, accent.b, 0.95),
+                    Rgba::new(1.0, 1.0, 1.0, 0.55),
+                    TextAlign::Left,
+                    crisp,
+                );
+                let qibla_deg = crate::prayer::qibla_bearing_deg();
+                let details_txt = format!(
+                    "الإمساك {} · الشروق {} · القبلة {}° {}",
+                    crate::prayer::fmt_time(today_info.imsak, false),
+                    crate::prayer::fmt_time(today_info.sunrise, false),
+                    qibla_deg.round() as i32,
+                    crate::prayer::qibla_direction_ar(qibla_deg)
+                );
+                r.draw_text(
+                    &details_txt,
+                    panel_x + panel_w - pad - 260.0 * s,
+                    row1_y,
+                    260.0 * s,
+                    row_h,
+                    family,
+                    9.0 * fscale,
+                    500,
+                    Rgba::new(1.0, 1.0, 1.0, 0.55),
+                    TextAlign::Right,
+                    crisp,
+                );
+
+                // Row 2 (left block): next prayer name + big live countdown.
+                let left_x = panel_x + pad;
+                let row2_y = row1_y + row_h + 3.0 * s;
+                r.draw_text(
+                    next_kind.name_ar(),
+                    left_x,
+                    row2_y,
+                    170.0 * s,
+                    19.0 * s,
+                    family,
+                    16.0 * fscale,
+                    700,
+                    green,
+                    TextAlign::Left,
+                    crisp,
+                );
+                let countdown_txt =
+                    crate::prayer::fmt_countdown((next_abs - now_abs).max(0) as u64);
+                r.draw_text(
+                    &countdown_txt,
+                    left_x,
+                    row2_y + 19.0 * s,
+                    190.0 * s,
+                    33.0 * s,
+                    family,
+                    29.0 * fscale,
+                    700,
+                    Rgba::new(1.0, 1.0, 1.0, 0.98),
+                    TextAlign::Left,
+                    crisp,
+                );
+                let next_when = if next_date == crate::prayer::add_days(local_now.date, 1) {
+                    format!("{} غداً", crate::prayer::fmt_time(next_mins, false))
+                } else {
+                    crate::prayer::fmt_time(next_mins, false)
+                };
+                r.draw_text(
+                    &next_when,
+                    left_x,
+                    row2_y + 53.0 * s,
+                    150.0 * s,
+                    13.0 * s,
+                    family,
+                    10.0 * fscale,
+                    600,
+                    Rgba::new(1.0, 1.0, 1.0, 0.62),
+                    TextAlign::Left,
+                    crisp,
+                );
+                let source_txt = if today_info.from_api {
+                    "القاهرة · الهيئة المصرية (API)"
+                } else {
+                    "القاهرة · حساب محلي"
+                };
+                r.draw_text(
+                    source_txt,
+                    left_x,
+                    row2_y + 67.0 * s,
+                    190.0 * s,
+                    13.0 * s,
+                    family,
+                    9.0 * fscale,
+                    500,
+                    Rgba::new(1.0, 1.0, 1.0, 0.45),
                     TextAlign::Left,
                     crisp,
                 );
 
-                // Right-aligned toggle cluster: alerts master switch + sound.
+                // Row 2 (right): alert summary pill (master on/off toggle).
+                let mut offsets_sorted =
+                    crate::prayer::normalize_offsets(&self.config.prayer_alert_offsets);
+                offsets_sorted.sort_unstable();
+                let alerts_on =
+                    self.config.prayer_alerts_enabled && !offsets_sorted.is_empty();
+                let pill_lbl = if !alerts_on {
+                    "التنبيهات متوقفة".to_string()
+                } else if offsets_sorted.len() == 1 {
+                    let v = offsets_sorted[0];
+                    format!(
+                        "قبل {} {} ▾",
+                        v,
+                        if v == 5 { "دقائق" } else { "دقيقة" }
+                    )
+                } else {
+                    let joined = offsets_sorted
+                        .iter()
+                        .map(|v| v.to_string())
+                        .collect::<Vec<_>>()
+                        .join("+");
+                    format!("تنبيهات قبل: {} ▾", joined)
+                };
+                let pill_w = (r
+                    .measure_text_width(&pill_lbl, family, 10.0 * fscale, 600)
+                    .ceil()
+                    + 26.0 * s)
+                    .clamp(112.0 * s, 215.0 * s);
+                let pill_rect = RectF {
+                    x: panel_x + panel_w - pad - pill_w,
+                    y: row2_y,
+                    w: pill_w,
+                    h: 24.0 * s,
+                };
+                let hov = pill_rect.contains(self.mouse_x, self.mouse_y);
+                r.draw_glass_pill_btn(
+                    pill_rect.x,
+                    pill_rect.y,
+                    pill_rect.w,
+                    pill_rect.h,
+                    12.0 * s,
+                    hov,
+                    alerts_on,
+                    accent,
+                );
+                r.draw_text(
+                    &pill_lbl,
+                    pill_rect.x,
+                    pill_rect.y,
+                    pill_rect.w,
+                    pill_rect.h,
+                    family,
+                    10.0 * fscale,
+                    600,
+                    if alerts_on {
+                        Rgba::new(1.0, 1.0, 1.0, 0.92)
+                    } else {
+                        Rgba::new(1.0, 1.0, 1.0, 0.50)
+                    },
+                    TextAlign::Center,
+                    crisp,
+                );
+                self.widgets.push(HitItem {
+                    rect: pill_rect,
+                    action: WidgetAction::TogglePrayerAlerts,
+                });
+                r.draw_text(
+                    "فعّل أكتر من وقت من الشرائح تحت",
+                    pill_rect.x,
+                    pill_rect.y + 27.0 * s,
+                    pill_w,
+                    12.0 * s,
+                    family,
+                    8.5 * fscale,
+                    500,
+                    Rgba::new(1.0, 1.0, 1.0, 0.42),
+                    TextAlign::Right,
+                    crisp,
+                );
+
+                // Row 3: multi-offset chips + sound toggle + hide pill.
+                let chips_y = strip_y + 108.0 * s;
+                let chip_row_h = 18.0 * s;
+                r.draw_text(
+                    "قبل الصلاة:",
+                    panel_x + pad,
+                    chips_y,
+                    64.0 * s,
+                    chip_row_h,
+                    family,
+                    9.5 * fscale,
+                    600,
+                    Rgba::new(1.0, 1.0, 1.0, 0.62),
+                    TextAlign::Left,
+                    crisp,
+                );
+                let hide_rect = RectF {
+                    x: panel_x + panel_w - pad - 20.0 * s,
+                    y: chips_y,
+                    w: 20.0 * s,
+                    h: chip_row_h,
+                };
                 let sound_lbl = "صوت";
-                let alerts_lbl = "تنبيه";
                 let sound_w = (r
                     .measure_text_width(sound_lbl, family, 9.0 * fscale, 600)
                     .ceil()
                     + 14.0)
                     .clamp(36.0, 60.0);
-                let alerts_w = (r
-                    .measure_text_width(alerts_lbl, family, 9.0 * fscale, 600)
-                    .ceil()
-                    + 14.0)
-                    .clamp(36.0, 64.0);
                 let sound_rect = RectF {
-                    x: panel_x + panel_w - pad - sound_w,
-                    y: hide_rect.y,
+                    x: hide_rect.x - 6.0 * s - sound_w,
+                    y: chips_y,
                     w: sound_w,
-                    h: row_h,
+                    h: chip_row_h,
                 };
-                let alerts_rect = RectF {
-                    x: sound_rect.x - 6.0 * s - alerts_w,
-                    y: hide_rect.y,
-                    w: alerts_w,
-                    h: row_h,
-                };
-                for (rect, lbl, on, act) in [
-                    (
-                        alerts_rect,
-                        alerts_lbl,
-                        self.config.prayer_alerts_enabled,
-                        WidgetAction::TogglePrayerAlerts,
-                    ),
+                for (rect, lbl, on, act, sz) in [
                     (
                         sound_rect,
                         sound_lbl,
                         self.config.prayer_sound_enabled,
                         WidgetAction::TogglePrayerSound,
+                        9.0_f32,
+                    ),
+                    (
+                        hide_rect,
+                        "\u{00D7}",
+                        false,
+                        WidgetAction::TogglePrayerTimes,
+                        11.0_f32,
                     ),
                 ] {
                     let hov = rect.contains(self.mouse_x, self.mouse_y);
@@ -7345,7 +7578,7 @@ WidgetAction::SelectSearchTab(tab) => {
                         rect.y,
                         rect.w,
                         rect.h,
-                        row_h * 0.5,
+                        chip_row_h * 0.5,
                         hov,
                         on,
                         accent,
@@ -7353,39 +7586,22 @@ WidgetAction::SelectSearchTab(tab) => {
                     r.draw_text(
                         lbl,
                         rect.x,
-                        rect.y,
+                        rect.y - 1.0,
                         rect.w,
                         rect.h,
                         family,
-                        9.0 * fscale,
+                        sz * fscale,
                         600,
                         if on {
                             accent
                         } else {
-                            Rgba::new(1.0, 1.0, 1.0, 0.55)
+                            Rgba::new(1.0, 1.0, 1.0, 0.72)
                         },
                         TextAlign::Center,
                         crisp,
                     );
                     self.widgets.push(HitItem { rect, action: act });
                 }
-
-                // Multi-offset chips: tap several to alert at several times
-                // before every prayer (0 = at the prayer/adhan itself).
-                let chips_y = hide_rect.y + row_h + 5.0 * s;
-                r.draw_text(
-                    "قبل الصلاة:",
-                    panel_x + pad,
-                    chips_y,
-                    64.0 * s,
-                    row_h,
-                    family,
-                    9.5 * fscale,
-                    600,
-                    Rgba::new(1.0, 1.0, 1.0, 0.62),
-                    TextAlign::Left,
-                    crisp,
-                );
                 let mut chip_x = panel_x + pad + 68.0 * s;
                 for &off in crate::prayer::ALERT_OFFSET_CHIPS.iter() {
                     let lbl = if off == 0 {
@@ -7402,7 +7618,7 @@ WidgetAction::SelectSearchTab(tab) => {
                         x: chip_x,
                         y: chips_y,
                         w: chip_w,
-                        h: row_h,
+                        h: chip_row_h,
                     };
                     let active = self.config.prayer_alert_offsets.contains(&off);
                     let hov = chip_rect.contains(self.mouse_x, self.mouse_y);
@@ -7411,7 +7627,7 @@ WidgetAction::SelectSearchTab(tab) => {
                         chip_rect.y,
                         chip_rect.w,
                         chip_rect.h,
-                        row_h * 0.5,
+                        chip_row_h * 0.5,
                         hov,
                         active,
                         accent,
@@ -7440,39 +7656,107 @@ WidgetAction::SelectSearchTab(tab) => {
                     chip_x += chip_w + 5.0 * s;
                 }
 
-                // Six times, Fajr on the right (RTL reading order).
-                let times_y = chips_y + row_h + 5.0 * s;
-                let col_w = panel_w / 6.0;
-                for (i, kind) in crate::prayer::PrayerKind::ALL.iter().enumerate() {
-                    let col_x = panel_x + panel_w - (i as f32 + 1.0) * col_w;
-                    let mins = times.at(*kind);
-                    let is_next = *kind == next_kind;
-                    let is_past = crate::prayer::abs_secs(local_now.date, mins as i64 * 60)
-                        < now_abs
-                        && !is_next;
+                // Row 4: timeline of the five prayers with a now-marker.
+                // After today's Isha the strip rolls over to tomorrow.
+                let timeline_date =
+                    if now_abs
+                        >= crate::prayer::abs_secs(
+                            today_info.date,
+                            today_info.isha as i64 * 60,
+                        ) {
+                        crate::prayer::add_days(today_info.date, 1)
+                    } else {
+                        today_info.date
+                    };
+                let tl_info = self.prayer_info_for(timeline_date);
+                let tl_kinds = [
+                    crate::prayer::PrayerKind::Fajr,
+                    crate::prayer::PrayerKind::Dhuhr,
+                    crate::prayer::PrayerKind::Asr,
+                    crate::prayer::PrayerKind::Maghrib,
+                    crate::prayer::PrayerKind::Isha,
+                ];
+                let line_y = strip_y + 140.0 * s;
+                let tl_x0 = panel_x + pad + 6.0 * s;
+                let tl_x1 = panel_x + panel_w - pad - 6.0 * s;
+                let node_x = |i: usize| tl_x0 + (tl_x1 - tl_x0) * (i as f32 / 4.0);
+                let lerp = |a: f32, b: f32, t: f32| a + (b - a) * t;
+                r.draw_line(
+                    tl_x0,
+                    line_y,
+                    tl_x1,
+                    line_y,
+                    2.0 * s,
+                    Rgba::new(1.0, 1.0, 1.0, 0.25),
+                );
+                let node_abs = |info: &crate::prayer::PrayerDayInfo, kind: crate::prayer::PrayerKind| {
+                    crate::prayer::abs_secs(info.date, info.at(kind) as i64 * 60)
+                };
+                let fajr_abs = node_abs(&tl_info, crate::prayer::PrayerKind::Fajr);
+                let marker_x = if now_abs < fajr_abs {
+                    // Night interval (prev Isha → this Fajr) mapped onto the
+                    // Fajr→Dhuhr segment, like the reference design.
+                    let prev_info =
+                        self.prayer_info_for(crate::prayer::add_days(tl_info.date, -1));
+                    let prev_isha = node_abs(&prev_info, crate::prayer::PrayerKind::Isha);
+                    let frac = ((now_abs - prev_isha).max(0) as f32
+                        / ((fajr_abs - prev_isha).max(1) as f32))
+                    .clamp(0.0, 1.0);
+                    lerp(node_x(0), node_x(1), frac)
+                } else {
+                    let mut x = tl_x1;
+                    for i in 0..4 {
+                        let a = node_abs(&tl_info, tl_kinds[i]);
+                        let b = node_abs(&tl_info, tl_kinds[i + 1]);
+                        if now_abs >= a && now_abs < b {
+                            let frac = ((now_abs - a).max(0) as f32
+                                / ((b - a).max(1) as f32))
+                            .clamp(0.0, 1.0);
+                            x = lerp(node_x(i), node_x(i + 1), frac);
+                            break;
+                        }
+                    }
+                    x
+                };
+                for (i, kind) in tl_kinds.iter().enumerate() {
+                    let x = node_x(i);
+                    let mins = tl_info.at(*kind);
+                    let at_abs = node_abs(&tl_info, *kind);
+                    let is_next = *kind == next_kind && tl_info.date == next_date;
+                    let is_past = at_abs < now_abs && !is_next;
                     if is_next {
-                        r.fill_rounded_rect(
-                            col_x + 3.0 * s,
-                            times_y - 2.0 * s,
-                            (col_w - 6.0 * s).max(10.0),
-                            34.0 * s,
-                            8.0 * s,
-                            Rgba::new(accent.r, accent.g, accent.b, 0.16),
+                        r.draw_circle(
+                            x,
+                            line_y,
+                            7.0 * s,
+                            2.0 * s,
+                            Rgba::u8(52, 211, 153, 0.95),
+                        );
+                    } else {
+                        r.fill_circle(
+                            x,
+                            line_y,
+                            if is_past { 3.5 * s } else { 4.0 * s },
+                            if is_past {
+                                Rgba::new(1.0, 1.0, 1.0, 0.35)
+                            } else {
+                                Rgba::new(1.0, 1.0, 1.0, 0.55)
+                            },
                         );
                     }
                     let name_col = if is_next {
-                        accent
+                        green
                     } else if is_past {
-                        Rgba::new(1.0, 1.0, 1.0, 0.38)
+                        Rgba::new(1.0, 1.0, 1.0, 0.40)
                     } else {
                         Rgba::new(1.0, 1.0, 1.0, 0.62)
                     };
                     r.draw_text(
                         kind.name_ar(),
-                        col_x,
-                        times_y,
-                        col_w,
-                        14.0 * s,
+                        x - 34.0 * s,
+                        line_y + 9.0 * s,
+                        68.0 * s,
+                        13.0 * s,
                         family,
                         9.5 * fscale,
                         if is_next { 700 } else { 600 },
@@ -7481,18 +7765,18 @@ WidgetAction::SelectSearchTab(tab) => {
                         crisp,
                     );
                     let time_col = if is_next {
-                        Rgba::new(accent.r, accent.g, accent.b, 0.98)
+                        green
                     } else if is_past {
-                        Rgba::new(1.0, 1.0, 1.0, 0.38)
+                        Rgba::new(1.0, 1.0, 1.0, 0.40)
                     } else {
                         Rgba::new(1.0, 1.0, 1.0, 0.92)
                     };
                     r.draw_text(
-                        &crate::prayer::fmt_time(mins, h24),
-                        col_x,
-                        times_y + 14.0 * s,
-                        col_w,
-                        17.0 * s,
+                        &crate::prayer::fmt_time(mins, false),
+                        x - 34.0 * s,
+                        line_y + 23.0 * s,
+                        68.0 * s,
+                        15.0 * s,
                         family,
                         11.0 * fscale,
                         if is_next { 700 } else { 600 },
@@ -7501,6 +7785,12 @@ WidgetAction::SelectSearchTab(tab) => {
                         crisp,
                     );
                 }
+                r.fill_circle(
+                    marker_x,
+                    line_y,
+                    3.0 * s,
+                    Rgba::u8(251, 146, 60, 0.98),
+                );
             }
 
             draw_page_dots(r, &mut self.widgets, ExpandedPanel::Widgets);

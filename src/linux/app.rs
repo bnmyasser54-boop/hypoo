@@ -727,6 +727,11 @@ impl CoreRuntime {
                 UiEffect::TogglePowerSaver => {
                     self.cc_ctrl.toggle_power_saver();
                 }
+                UiEffect::RefreshPrayerTimes => {
+                    // No API client wired on this platform (Windows build is
+                    // the supported target); the built-in offline Cairo
+                    // calculation (PrayerDayInfo::local) is used instead.
+                }
                 UiEffect::LockScreen => {
                     self.cc_ctrl.lock_screen();
                 }

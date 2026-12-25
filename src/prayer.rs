@@ -4,7 +4,11 @@
 //
 //! Prayer times for Cairo, Egypt + multi-offset pre-prayer alerts.
 //!
-//! Calculation is 100% offline (no network, no API key): NOAA solar-position
+//! Primary source: the free Aladhan API (no key needed; method 5 =
+//! Egyptian General Authority of Survey), fetched on a background thread
+//! and cached on disk per day — see `start_prayer_service`. When offline
+//! or the API is unreachable, an built-in offline calculation is used:
+//! NOAA solar-position
 //! algorithm (equation of time + solar declination, iterated per event)
 //! for fixed Cairo coordinates (30.0444°N, 31.2357°E), using the Egyptian
 //! General Authority of Survey conventions — the same method Aladhan
@@ -18,7 +22,10 @@
 //! from the last Friday of April to the last Friday of October
 //! (in effect since 2023; years before 2023 are treated as UTC+2).
 
-use std::collections::HashSet;
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, HashSet};
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, mpsc};
 
 pub const CAIRO_LAT: f64 = 30.0444;
 pub const CAIRO_LNG: f64 = 31.2357;
@@ -333,6 +340,368 @@ pub fn now_local() -> LocalDateTime {
     }
 }
 
+
+// ---------------------------------------------------------------------
+// Day info: API (Aladhan) primary source + offline calculation fallback
+// ---------------------------------------------------------------------
+
+/// One Gregorian day of Cairo prayer times, from the Aladhan API when
+/// available (`from_api = true`) or from the built-in offline solar
+/// calculation otherwise. Times are minutes since local midnight.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PrayerDayInfo {
+    pub date: PrayerDate,
+    pub fajr: u32,
+    pub sunrise: u32,
+    pub dhuhr: u32,
+    pub asr: u32,
+    pub maghrib: u32,
+    pub isha: u32,
+    pub imsak: u32,
+    pub hijri_day: u32,
+    pub hijri_month: u32,
+    pub hijri_year: i32,
+    pub from_api: bool,
+}
+
+impl PrayerDayInfo {
+    pub fn at(&self, kind: PrayerKind) -> u32 {
+        match kind {
+            PrayerKind::Fajr => self.fajr,
+            PrayerKind::Sunrise => self.sunrise,
+            PrayerKind::Dhuhr => self.dhuhr,
+            PrayerKind::Asr => self.asr,
+            PrayerKind::Maghrib => self.maghrib,
+            PrayerKind::Isha => self.isha,
+        }
+    }
+
+    pub fn times(&self) -> PrayerTimes {
+        PrayerTimes {
+            fajr: self.fajr,
+            sunrise: self.sunrise,
+            dhuhr: self.dhuhr,
+            asr: self.asr,
+            maghrib: self.maghrib,
+            isha: self.isha,
+        }
+    }
+
+    /// Offline calculation for `date` (Imsak = Fajr − 10 min, tabular Hijri).
+    pub fn local(date: PrayerDate) -> Self {
+        let t = prayer_times(date);
+        let (hijri_year, hijri_month, hijri_day) = hijri_from_gregorian(date);
+        Self {
+            date,
+            fajr: t.fajr,
+            sunrise: t.sunrise,
+            dhuhr: t.dhuhr,
+            asr: t.asr,
+            maghrib: t.maghrib,
+            isha: t.isha,
+            imsak: t.fajr.saturating_sub(10),
+            hijri_day,
+            hijri_month,
+            hijri_year,
+            from_api: false,
+        }
+    }
+}
+
+pub fn date_key(date: PrayerDate) -> String {
+    format!("{:04}-{:02}-{:02}", date.year, date.month, date.day)
+}
+
+pub const HIJRI_MONTHS_AR: [&str; 12] = [
+    "محرم",
+    "صفر",
+    "ربيع الأول",
+    "ربيع الآخر",
+    "جمادى الأولى",
+    "جمادى الآخرة",
+    "رجب",
+    "شعبان",
+    "رمضان",
+    "شوال",
+    "ذو القعدة",
+    "ذو الحجة",
+];
+
+fn islamic_to_jdn(year: i64, month: i64, day: i64) -> i64 {
+    day + (59 * (month - 1) + 1) / 2 + (year - 1) * 354 + (3 + 11 * year) / 30 + 1948439 - 1
+}
+
+/// Tabular (civil) Hijri conversion — fallback when the API result (which
+/// carries the official Hijri date) is unavailable. Accurate to ±1 day.
+pub fn hijri_from_gregorian(date: PrayerDate) -> (i32, u32, u32) {
+    let jd = days_from_civil(date.year, date.month, date.day) + 2440588;
+    let (mut lo, mut hi) = (1000_i64, 2000_i64);
+    while lo < hi {
+        let mid = (lo + hi + 1) / 2;
+        if islamic_to_jdn(mid, 1, 1) <= jd {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    let year = lo;
+    let mut month: i64 = 1;
+    for cand in 1..=12_i64 {
+        if islamic_to_jdn(year, cand, 1) <= jd {
+            month = cand;
+        }
+    }
+    let day = jd - islamic_to_jdn(year, month, 1) + 1;
+    (year as i32, month as u32, day.max(1) as u32)
+}
+
+/// Initial great-circle bearing (degrees clockwise from true north) from
+/// Cairo to the Kaaba (21.4225°N, 39.8262°E) — about 136°, south-east.
+pub fn qibla_bearing_deg() -> f64 {
+    let (lat1, lon1) = (CAIRO_LAT.to_radians(), CAIRO_LNG.to_radians());
+    let (lat2, lon2) = (21.4225_f64.to_radians(), 39.8262_f64.to_radians());
+    let dlon = lon2 - lon1;
+    let y = dlon.sin();
+    let x = lat1.cos() * lat2.tan() - lat1.sin() * dlon.cos();
+    y.atan2(x).to_degrees().rem_euclid(360.0)
+}
+
+/// Arabic 8-wind name for a bearing in degrees (0 = north, clockwise).
+pub fn qibla_direction_ar(deg: f64) -> &'static str {
+    const DIRS: [&str; 8] = [
+        "شمال",
+        "شمال شرق",
+        "شرق",
+        "جنوب شرق",
+        "جنوب",
+        "جنوب غرب",
+        "غرب",
+        "شمال غرب",
+    ];
+    DIRS[((deg + 22.5) / 45.0).floor() as usize % 8]
+}
+
+fn parse_hhmm(raw: &str) -> Option<u32> {
+    let clean: String = raw
+        .chars()
+        .take_while(|c| c.is_ascii_digit() || *c == ':')
+        .collect();
+    let (h, m) = clean.split_once(':')?;
+    Some(h.parse::<u32>().ok()? * 60 + m.parse::<u32>().ok()?)
+}
+
+/// Parse one day from the free Aladhan API response:
+/// `GET /v1/timingsByCity/DD-MM-YYYY?city=Cairo&country=Egypt&method=5`
+/// (method 5 = Egyptian General Authority of Survey). No API key needed.
+pub fn parse_aladhan_day(body: &str, date: PrayerDate) -> Option<PrayerDayInfo> {
+    let val: serde_json::Value = serde_json::from_str(body).ok()?;
+    let timings = &val["data"]["timings"];
+    let hijri = &val["data"]["date"]["hijri"];
+    let get = |k: &str| timings[k].as_str().and_then(parse_hhmm);
+    let fajr = get("Fajr")?;
+    let (fb_year, fb_month, fb_day) = hijri_from_gregorian(date);
+    Some(PrayerDayInfo {
+        date,
+        fajr,
+        sunrise: get("Sunrise")?,
+        dhuhr: get("Dhuhr")?,
+        asr: get("Asr")?,
+        maghrib: get("Maghrib")?,
+        isha: get("Isha")?,
+        imsak: get("Imsak").unwrap_or_else(|| fajr.saturating_sub(10)),
+        hijri_year: hijri["year"]
+            .as_str()
+            .and_then(|s| s.parse::<i32>().ok())
+            .unwrap_or(fb_year),
+        hijri_month: hijri["month"]["number"]
+            .as_u64()
+            .map(|v| v as u32)
+            .unwrap_or(fb_month),
+        hijri_day: hijri["day"]
+            .as_str()
+            .and_then(|s| s.parse::<u32>().ok())
+            .unwrap_or(fb_day),
+        from_api: true,
+    })
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct CachedDay {
+    fajr: u32,
+    sunrise: u32,
+    dhuhr: u32,
+    asr: u32,
+    maghrib: u32,
+    isha: u32,
+    imsak: u32,
+    hijri_day: u32,
+    hijri_month: u32,
+    hijri_year: i32,
+}
+
+impl From<&PrayerDayInfo> for CachedDay {
+    fn from(info: &PrayerDayInfo) -> Self {
+        Self {
+            fajr: info.fajr,
+            sunrise: info.sunrise,
+            dhuhr: info.dhuhr,
+            asr: info.asr,
+            maghrib: info.maghrib,
+            isha: info.isha,
+            imsak: info.imsak,
+            hijri_day: info.hijri_day,
+            hijri_month: info.hijri_month,
+            hijri_year: info.hijri_year,
+        }
+    }
+}
+
+impl CachedDay {
+    fn to_info(&self, date: PrayerDate) -> PrayerDayInfo {
+        PrayerDayInfo {
+            date,
+            fajr: self.fajr,
+            sunrise: self.sunrise,
+            dhuhr: self.dhuhr,
+            asr: self.asr,
+            maghrib: self.maghrib,
+            isha: self.isha,
+            imsak: self.imsak,
+            hijri_day: self.hijri_day,
+            hijri_month: self.hijri_month,
+            hijri_year: self.hijri_year,
+            from_api: true,
+        }
+    }
+}
+
+fn prayer_cache_path() -> PathBuf {
+    crate::config::config_file_path()
+        .parent()
+        .map(|p| p.to_path_buf())
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join("prayer-cache.json")
+}
+
+fn load_prayer_cache() -> BTreeMap<String, CachedDay> {
+    let path = prayer_cache_path();
+    if let Ok(meta) = std::fs::metadata(&path) {
+        if meta.len() > 262_144 {
+            return BTreeMap::new();
+        }
+    }
+    std::fs::read_to_string(&path)
+        .ok()
+        .and_then(|t| serde_json::from_str(&t).ok())
+        .unwrap_or_default()
+}
+
+fn save_prayer_cache(cache: &BTreeMap<String, CachedDay>) {
+    let path = prayer_cache_path();
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if let Ok(json) = serde_json::to_string_pretty(cache) {
+        let _ = std::fs::write(&path, json);
+    }
+}
+
+/// Latest result published by the background fetch worker.
+#[derive(Debug, Clone, Default)]
+pub struct PrayerFetchState {
+    pub days: Vec<PrayerDayInfo>,
+    pub failed: bool,
+}
+
+pub struct PrayerController {
+    pub latest: Arc<Mutex<PrayerFetchState>>,
+    tx: mpsc::Sender<()>,
+}
+
+impl PrayerController {
+    pub fn request_refresh(&self) {
+        let _ = self.tx.send(());
+    }
+}
+
+#[cfg(target_os = "windows")]
+pub fn start_prayer_service(hwnd_raw: isize, msg_id: u32) -> PrayerController {
+    start_prayer_service_inner(Arc::new(move || unsafe {
+        let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(
+            windows::Win32::Foundation::HWND(hwnd_raw as *mut std::ffi::c_void),
+            msg_id,
+            windows::Win32::Foundation::WPARAM(0),
+            windows::Win32::Foundation::LPARAM(0),
+        );
+    }))
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn start_prayer_service(wake: Arc<dyn Fn() + Send + Sync>) -> PrayerController {
+    start_prayer_service_inner(wake)
+}
+
+/// Background worker: resolves today + tomorrow, disk cache first, then the
+/// free Aladhan API. Keeps a rolling cache so alerts keep working offline
+/// (same approach as Poni: only the city/dates leave the PC, a cache of
+/// daily tables stays on disk).
+fn start_prayer_service_inner(wake_ui: Arc<dyn Fn() + Send + Sync>) -> PrayerController {
+    let latest = Arc::new(Mutex::new(PrayerFetchState::default()));
+    let (tx, rx) = mpsc::channel::<()>();
+    let latest_bg = latest.clone();
+    let _ = std::thread::Builder::new()
+        .name("prayer-service".to_string())
+        .stack_size(256 * 1024)
+        .spawn(move || {
+            let mut http = crate::lyrics::WinHttpClient::new();
+            let mut cache = load_prayer_cache();
+            while let Ok(()) = rx.recv() {
+                let mut pending = true;
+                while pending {
+                    pending = rx.try_recv().is_ok();
+                }
+                let today = now_local().date;
+                let mut infos: Vec<PrayerDayInfo> = Vec::new();
+                let mut dirty = false;
+                for date in [today, add_days(today, 1)] {
+                    let key = date_key(date);
+                    if let Some(cached) = cache.get(&key) {
+                        infos.push(cached.to_info(date));
+                        continue;
+                    }
+                    let path = format!(
+                        "/v1/timingsByCity/{:02}-{:02}-{}?city=Cairo&country=Egypt&method=5",
+                        date.day, date.month, date.year
+                    );
+                    if let Ok((200, body)) =
+                        http.get("api.aladhan.com", &path, "Accept: application/json\r\n")
+                    {
+                        if let Some(info) = parse_aladhan_day(&body, date) {
+                            cache.insert(key, CachedDay::from(&info));
+                            dirty = true;
+                            infos.push(info);
+                        }
+                    }
+                }
+                if dirty {
+                    let floor = date_key(add_days(today, -1));
+                    cache.retain(|k, _| k.as_str() >= floor.as_str());
+                    save_prayer_cache(&cache);
+                }
+                if let Ok(mut g) = latest_bg.lock() {
+                    if infos.is_empty() {
+                        g.failed = true;
+                    } else {
+                        g.days = infos;
+                        g.failed = false;
+                    }
+                }
+                wake_ui();
+            }
+        });
+    PrayerController { latest, tx }
+}
+
 // ---------------------------------------------------------------------
 // Alerts
 // ---------------------------------------------------------------------
@@ -367,29 +736,35 @@ fn fired_key(date: PrayerDate, prayer: PrayerKind, offset_mins: i32) -> String {
     )
 }
 
-/// All alert instants (absolute seconds) for prayers around `base_date`.
 fn alert_targets(
-    date: PrayerDate,
+    info: &PrayerDayInfo,
     offsets: &[i32],
     out: &mut Vec<(i64, PrayerKind, PrayerDate, i32, u32)>,
 ) {
-    let times = prayer_times(date);
     for kind in PrayerKind::ALL {
         if !kind.is_alertable() {
             continue;
         }
-        let prayer_abs = abs_secs(date, times.at(kind) as i64 * 60);
+        let prayer_abs = abs_secs(info.date, info.at(kind) as i64 * 60);
         for &off in offsets {
-            out.push((prayer_abs - off as i64 * 60, kind, date, off, times.at(kind)));
+            out.push((prayer_abs - off as i64 * 60, kind, info.date, off, info.at(kind)));
         }
     }
+}
+
+/// Offline-calculated day infos for `now.date + from ..= to` (fallback window).
+fn local_window(now: &LocalDateTime, from: i64, to: i64) -> Vec<PrayerDayInfo> {
+    (from..=to)
+        .map(|delta| PrayerDayInfo::local(add_days(now.date, delta)))
+        .collect()
 }
 
 /// Fire any alerts whose instant has been reached (within the grace window)
 /// and that have not fired yet for this date/prayer/offset combination.
 /// A given offset fires at most once — several offsets can therefore be
 /// enabled simultaneously (e.g. 15 min before AND 5 min before AND at time).
-pub fn collect_due_alerts(
+pub fn collect_due_alerts_with(
+    days: &[PrayerDayInfo],
     now: &LocalDateTime,
     offsets: &[i32],
     fired: &mut HashSet<String>,
@@ -410,8 +785,8 @@ pub fn collect_due_alerts(
     fired.retain(|k| keep_prefixes.iter().any(|p| k.starts_with(p)));
 
     let mut targets = Vec::new();
-    for delta in -1..=1 {
-        alert_targets(add_days(now.date, delta), &offsets, &mut targets);
+    for info in days {
+        alert_targets(info, &offsets, &mut targets);
     }
     let mut events = Vec::new();
     for (target, kind, date, off, prayer_mins) in targets {
@@ -431,17 +806,31 @@ pub fn collect_due_alerts(
     events
 }
 
+/// Offline-calculation wrapper around [`collect_due_alerts_with`].
+pub fn collect_due_alerts(
+    now: &LocalDateTime,
+    offsets: &[i32],
+    fired: &mut HashSet<String>,
+) -> Vec<AlertEvent> {
+    let days = local_window(now, -1, 1);
+    collect_due_alerts_with(&days, now, offsets, fired)
+}
+
 /// Seconds from `now` until the next alert instant (0 if one is due now),
 /// for scheduling a zero-CPU kernel wakeup in the main loop.
-pub fn secs_until_next_alert(now: &LocalDateTime, offsets: &[i32]) -> Option<u64> {
+pub fn secs_until_next_alert_with(
+    days: &[PrayerDayInfo],
+    now: &LocalDateTime,
+    offsets: &[i32],
+) -> Option<u64> {
     let offsets = normalize_offsets(offsets);
     if offsets.is_empty() {
         return None;
     }
     let now_abs = abs_secs(now.date, now.secs_of_day as i64);
     let mut targets = Vec::new();
-    for delta in -1..=2 {
-        alert_targets(add_days(now.date, delta), &offsets, &mut targets);
+    for info in days {
+        alert_targets(info, &offsets, &mut targets);
     }
     let mut best: Option<i64> = None;
     for (target, ..) in targets {
@@ -458,26 +847,38 @@ pub fn secs_until_next_alert(now: &LocalDateTime, offsets: &[i32]) -> Option<u64
     best.map(|s| s as u64)
 }
 
-/// The next prayer (excluding sunrise) at or after `now`, scanning today
-/// and tomorrow. Returns (kind, date, prayer minutes-of-day).
-pub fn next_prayer(now: &LocalDateTime) -> (PrayerKind, PrayerDate, u32) {
+/// Offline wrapper for [`secs_until_next_alert_with`].
+pub fn secs_until_next_alert(now: &LocalDateTime, offsets: &[i32]) -> Option<u64> {
+    let days = local_window(now, -1, 2);
+    secs_until_next_alert_with(&days, now, offsets)
+}
+
+/// The next prayer (excluding sunrise) at or after `now` among `days`.
+/// Returns (kind, date, prayer minutes-of-day).
+pub fn next_prayer_with(
+    days: &[PrayerDayInfo],
+    now: &LocalDateTime,
+) -> Option<(PrayerKind, PrayerDate, u32)> {
     let now_abs = abs_secs(now.date, now.secs_of_day as i64);
     let mut best: Option<(i64, PrayerKind, PrayerDate, u32)> = None;
-    for delta in 0..=1 {
-        let date = add_days(now.date, delta);
-        let times = prayer_times(date);
+    for info in days {
         for kind in PrayerKind::ALL {
             if !kind.is_alertable() {
                 continue;
             }
-            let at = abs_secs(date, times.at(kind) as i64 * 60);
+            let at = abs_secs(info.date, info.at(kind) as i64 * 60);
             if at >= now_abs && best.map(|(b, ..)| at < b).unwrap_or(true) {
-                best = Some((at, kind, date, times.at(kind)));
+                best = Some((at, kind, info.date, info.at(kind)));
             }
         }
     }
-    let (_, kind, date, mins) = best.expect("tomorrow always has prayers");
-    (kind, date, mins)
+    best.map(|(_, kind, date, mins)| (kind, date, mins))
+}
+
+/// Offline-calculation wrapper around [`next_prayer_with`].
+pub fn next_prayer(now: &LocalDateTime) -> (PrayerKind, PrayerDate, u32) {
+    let days = local_window(now, 0, 1);
+    next_prayer_with(&days, now).expect("tomorrow always has prayers")
 }
 
 // ---------------------------------------------------------------------
@@ -669,5 +1070,60 @@ mod tests {
         let t = prayer_times(d(2026, 6, 1));
         assert!(t.fajr < t.sunrise && t.sunrise < t.dhuhr && t.dhuhr < t.asr);
         assert!(t.asr < t.maghrib && t.maghrib < t.isha);
+    }
+
+    #[test]
+    fn parse_aladhan_day_real_fixture() {
+        // Real api.aladhan.com timingsByCity response, Cairo 2026-12-25 method 5.
+        let body = r##"{"code":200,"status":"OK","data":{"timings":{"Fajr":"05:16","Sunrise":"06:49","Dhuhr":"11:55","Asr":"14:43","Sunset":"17:02","Maghrib":"17:02","Isha":"18:25","Imsak":"05:06","Midnight":"23:55"},"date":{"hijri":{"day":"16","month":{"number":7,"en":"Rajab"},"year":"1448"}},"meta":{"timezone":"Africa/Cairo","method":{"id":5}}}}"##;
+        let info = parse_aladhan_day(body, d(2026, 12, 25)).expect("fixture must parse");
+        assert!(info.from_api);
+        assert_eq!(info.fajr, hm("05:16"));
+        assert_eq!(info.sunrise, hm("06:49"));
+        assert_eq!(info.dhuhr, hm("11:55"));
+        assert_eq!(info.asr, hm("14:43"));
+        assert_eq!(info.maghrib, hm("17:02"));
+        assert_eq!(info.isha, hm("18:25"));
+        assert_eq!(info.imsak, hm("05:06"));
+        assert_eq!((info.hijri_year, info.hijri_month, info.hijri_day), (1448, 7, 16));
+        assert_eq!(HIJRI_MONTHS_AR[(info.hijri_month - 1) as usize], "رجب");
+    }
+
+    #[test]
+    fn hijri_tabular_known_dates() {
+        assert_eq!(hijri_from_gregorian(d(2026, 12, 25)), (1448, 7, 16));
+        assert_eq!(hijri_from_gregorian(d(2024, 7, 7)), (1446, 1, 1));
+    }
+
+    #[test]
+    fn qibla_from_cairo_is_southeast_136() {
+        let deg = qibla_bearing_deg();
+        assert!((deg - 136.0).abs() < 1.5, "bearing {deg}");
+        assert_eq!(qibla_direction_ar(deg), "جنوب شرق");
+        assert_eq!(qibla_direction_ar(0.0), "شمال");
+        assert_eq!(qibla_direction_ar(180.0), "جنوب");
+    }
+
+    #[test]
+    fn alerts_use_api_times_when_provided() {
+        // Shift Fajr 30 minutes later than the local calculation, as an API
+        // response might; the alert must follow the API time, not the calc.
+        let mut today = PrayerDayInfo::local(d(2026, 12, 25));
+        today.fajr += 30;
+        today.from_api = true;
+        let days = vec![
+            PrayerDayInfo::local(d(2026, 12, 24)),
+            today,
+            PrayerDayInfo::local(d(2026, 12, 26)),
+        ];
+        let now = LocalDateTime {
+            date: d(2026, 12, 25),
+            secs_of_day: today.fajr * 60 - 5 * 60,
+        };
+        let mut fired = HashSet::new();
+        let ev = collect_due_alerts_with(&days, &now, &[5], &mut fired);
+        assert_eq!(ev.len(), 1);
+        assert_eq!(ev[0].prayer, PrayerKind::Fajr);
+        assert_eq!(ev[0].prayer_mins, today.fajr);
     }
 }

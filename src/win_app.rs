@@ -79,6 +79,7 @@ const WM_APP_SPOTIFY_AUTH: u32 = WM_APP + 12;
 const WM_APP_WEATHER: u32 = WM_APP + 13;
 const WM_APP_SEARCH: u32 = WM_APP + 15;
 const WM_APP_CONTROL_CENTER: u32 = WM_APP + 16;
+const WM_APP_PRAYER: u32 = WM_APP + 17;
 const WM_IME_SETCONTEXT: u32 = 0x0281;
 const WM_IME_STARTCOMPOSITION: u32 = 0x010D;
 const WM_IME_COMPOSITION: u32 = 0x010F;
@@ -378,6 +379,7 @@ struct AppContext {
     lyrics_ctrl: LyricsController,
     search_ctrl: crate::search::MusicSearchController,
     weather_ctrl: crate::widgets::WeatherController,
+    prayer_ctrl: crate::prayer::PrayerController,
     cc_ctrl: crate::control_center::ControlCenterController,
     notif_ctrl: NotificationController,
     sys_ctrl: SystemController,
@@ -1501,6 +1503,9 @@ fn apply_effects(ctx: &mut AppContext, effects: Vec<UiEffect>) {
                 ctx.weather_ctrl
                     .request_refresh(&ctx.ui.config.weather_city, force);
             }
+            UiEffect::RefreshPrayerTimes => {
+                ctx.prayer_ctrl.request_refresh();
+            }
             UiEffect::RefreshControlCenter => {
                 ctx.cc_ctrl.refresh();
             }
@@ -1869,6 +1874,21 @@ unsafe extern "system" fn wnd_proc(
                     let data = wx.clone();
                     drop(wx);
                     ctx.ui.on_weather_update(data);
+                }
+            });
+            LRESULT(0)
+        }
+        WM_APP_PRAYER => {
+            with_ctx(|ctx| {
+                if let Ok(state) = ctx.prayer_ctrl.latest.lock() {
+                    let failed = state.failed;
+                    let days = state.days.clone();
+                    drop(state);
+                    if failed {
+                        ctx.ui.on_prayer_failed();
+                    } else {
+                        ctx.ui.on_prayer_update(days);
+                    }
                 }
             });
             LRESULT(0)
@@ -2444,6 +2464,7 @@ pub fn run() {
     let lyrics_ctrl = lyrics::start_lyrics_service(hwnd_raw, WM_APP_LYRICS);
     let search_ctrl = crate::search::start_search_service(hwnd_raw, WM_APP_SEARCH);
     let weather_ctrl = crate::widgets::start_weather_service(hwnd_raw, WM_APP_WEATHER);
+    let prayer_ctrl = crate::prayer::start_prayer_service(hwnd_raw, WM_APP_PRAYER);
     let cc_ctrl = crate::control_center::start_control_center_service(
         hwnd_raw,
         WM_APP_CONTROL_CENTER,
@@ -2523,6 +2544,7 @@ pub fn run() {
             lyrics_ctrl,
             search_ctrl,
             weather_ctrl,
+            prayer_ctrl,
             cc_ctrl,
             notif_ctrl,
             sys_ctrl,
