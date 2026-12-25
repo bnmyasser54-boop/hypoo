@@ -1,0 +1,23 @@
+# Rust build artifacts
+target/
+screenshots/
+*.exe
+
+# MSIX packaging output & local test certificates
+dist/
+*.msix
+*.pfx
+*.cer
+
+# Local AI agent rules (internal use only)
+AGENTS.md
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+*.log
+.vscode/
+.idea/
+node_modules/
+/docs/zodiac
+browser-extension/bridge_token.txt

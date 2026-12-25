@@ -1,0 +1,51 @@
+name: Release
+
+# Hypoo fork: publishes ONE asset only — the portable Windows x64 .exe.
+# Trigger by pushing a tag like v1.9.0, or manually via "Run workflow".
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    name: Build & publish hypoo-windows-x64.exe
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run unit tests
+        run: cargo test
+
+      - name: Build release executable
+        run: cargo build --release
+
+      - name: Rename portable binary
+        shell: pwsh
+        run: |
+          $tag = if ($env:GITHUB_REF_NAME -like "v*") { $env:GITHUB_REF_NAME } else { "latest" }
+          Copy-Item "target\release\dynamic-rust.exe" "hypoo-$tag-windows-x64.exe"
+
+      - name: Upload Windows x64 executable artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: hypoo-windows-x64
+          path: hypoo-*-windows-x64.exe
+
+      - name: Publish GitHub Release (exe only)
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: hypoo-*-windows-x64.exe
+          generate_release_notes: true

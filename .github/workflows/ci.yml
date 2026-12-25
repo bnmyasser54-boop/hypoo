@@ -1,0 +1,57 @@
+name: CI
+
+# Hypoo fork: Windows x64 ONLY (no macOS / Linux / MSIX builds).
+on:
+  push:
+    paths-ignore:
+      - '**.md'
+      - 'docs/**'
+      - 'LICENSE'
+      - 'NOTICE'
+  pull_request:
+    paths-ignore:
+      - '**.md'
+      - 'docs/**'
+      - 'LICENSE'
+      - 'NOTICE'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-windows:
+    name: Clippy, Test & Build (Windows x64 exe)
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Rust stable
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run Clippy (deny warnings)
+        run: cargo clippy --all-targets -- -D warnings
+
+      - name: Run unit tests
+        run: cargo test
+
+      - name: Build release executable
+        run: cargo build --release
+
+      - name: Rename portable binary
+        run: Copy-Item "target\release\dynamic-rust.exe" "hypoo-windows-x64.exe"
+
+      - name: Upload Windows x64 executable artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: hypoo-windows-x64
+          path: hypoo-windows-x64.exe
