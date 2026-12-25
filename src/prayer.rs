@@ -120,19 +120,6 @@ pub struct PrayerTimes {
     pub isha: u32,
 }
 
-impl PrayerTimes {
-    pub fn at(&self, kind: PrayerKind) -> u32 {
-        match kind {
-            PrayerKind::Fajr => self.fajr,
-            PrayerKind::Sunrise => self.sunrise,
-            PrayerKind::Dhuhr => self.dhuhr,
-            PrayerKind::Asr => self.asr,
-            PrayerKind::Maghrib => self.maghrib,
-            PrayerKind::Isha => self.isha,
-        }
-    }
-}
-
 // ---------------------------------------------------------------------
 // Calendar helpers (Howard Hinnant's civil calendar algorithms)
 // ---------------------------------------------------------------------
@@ -373,17 +360,6 @@ impl PrayerDayInfo {
             PrayerKind::Asr => self.asr,
             PrayerKind::Maghrib => self.maghrib,
             PrayerKind::Isha => self.isha,
-        }
-    }
-
-    pub fn times(&self) -> PrayerTimes {
-        PrayerTimes {
-            fajr: self.fajr,
-            sunrise: self.sunrise,
-            dhuhr: self.dhuhr,
-            asr: self.asr,
-            maghrib: self.maghrib,
-            isha: self.isha,
         }
     }
 
@@ -807,6 +783,7 @@ pub fn collect_due_alerts_with(
 }
 
 /// Offline-calculation wrapper around [`collect_due_alerts_with`].
+#[allow(dead_code)]
 pub fn collect_due_alerts(
     now: &LocalDateTime,
     offsets: &[i32],
@@ -848,6 +825,7 @@ pub fn secs_until_next_alert_with(
 }
 
 /// Offline wrapper for [`secs_until_next_alert_with`].
+#[allow(dead_code)]
 pub fn secs_until_next_alert(now: &LocalDateTime, offsets: &[i32]) -> Option<u64> {
     let days = local_window(now, -1, 2);
     secs_until_next_alert_with(&days, now, offsets)
