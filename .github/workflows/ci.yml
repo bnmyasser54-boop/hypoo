@@ -39,7 +39,23 @@ jobs:
         uses: Swatinem/rust-cache@v2
 
       - name: Run Clippy (deny warnings)
-        run: cargo clippy --all-targets -- -D warnings
+        shell: pwsh
+        run: |
+          $raw = (& cargo clippy --all-targets -- -D warnings 2>&1 | Out-String)
+          $code = $LASTEXITCODE
+          $pending = ""
+          foreach ($line in ($raw -split "`r?`n")) {
+            if ($line -match '^error(\[[^\]]+\])?:\s*(.*)$') {
+              $pending = $Matches[2]
+              "::error::$pending"
+            } elseif ($line -match '^\s*-->\s*([^:]+):(\d+):(\d+)') {
+              $f = $Matches[1] -replace '\\','/'
+              "::error file=$f,line=$($Matches[2]),col=$($Matches[3])::$pending"
+              $pending = ""
+            }
+          }
+          $raw
+          exit $code
 
       - name: Run unit tests
         run: cargo test
