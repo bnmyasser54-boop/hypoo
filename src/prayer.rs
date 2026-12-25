@@ -350,7 +350,7 @@ pub struct AlertEvent {
 /// Clamp to 0..=720, drop duplicates, sort descending. Display/order in the
 /// UI chips follows `ALERT_OFFSET_CHIPS`; storage order does not matter.
 pub fn normalize_offsets(raw: &[i32]) -> Vec<i32> {
-    let mut out: Vec<i32> = raw.iter().map(|v| v.clamp(0, 720)).collect();
+    let mut out: Vec<i32> = raw.iter().copied().map(|v| v.clamp(0, 720)).collect();
     out.sort_unstable_by(|a, b| b.cmp(a));
     out.dedup();
     out
